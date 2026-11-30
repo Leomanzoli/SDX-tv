@@ -13,18 +13,25 @@
   Por isso este script também:
   - mede se a página está sendo desenhada (requestAnimationFrame) e tenta se curar: recria o vídeo e força
     repintura; se não voltar, recarrega a página;
-  - recria o vídeo a cada 10 min (se o apagão estiver ligado ao plano de vídeo, a página volta sozinha);
+  - faz toda recarga de forma segura (window.sdxSafeReload, usado também pelo app.js): só recarrega se o site
+    responder, porque sem rede a TV fica presa na tela de erro do navegador, e solta vídeo e imagens antes, para
+    a página nova não disputar memória e o canal de vídeo com a antiga;
+  - não recria o vídeo periodicamente (cada troca disputa o único canal de vídeo), só quando o tempo trava;
   - grava um diário de eventos em localStorage, visível em ?debug=1, com a tecla 0 do controle, ou em tv-log.html.
 
   Escrito em ES5 de propósito (navegadores de TV).
 */
 (function keepAwake() {
-  var VERSION = "v4.1";
+  var VERSION = "v5";
   var SRC = "keep-awake-dark.mp4?v=20261106-3";
   var CHECK_MS = 10000; // verificação de vídeo e de desenho
   var RECREATE_GAP_MS = 5000; // pausa entre destruir e recriar (a TV demora a soltar o canal de vídeo)
   var HEARTBEAT_MS = 5000;
-  var CYCLE_MS = 600000; // recria o vídeo a cada 10 min
+  var FROZEN_GAP_MS = 30000; // sinal de vida atrasado assim = a página ficou congelada (TV em espera, segundo plano)
+  var RELOAD_RELEASE_MS = 1500; // espera entre soltar vídeo/imagens e recarregar
+  var RELOAD_RETRY_MS = 60000; // site sem resposta: tenta recarregar de novo em 1 min
+  var RELOAD_STUCK_MS = 30000; // a recarga não aconteceu: volta a operar normalmente
+  var SITE_CHECK_TIMEOUT_MS = 10000;
   var HEAL_RECREATE_AFTER_MS = 20000; // sem desenhar há 20 s: recria vídeo + repinta
   var HEAL_RELOAD_AFTER_MS = 60000; // sem desenhar há 60 s: recarrega a página
   var HEAL_RELOAD_MIN_GAP_MS = 600000; // no máximo um reload de cura a cada 10 min
@@ -32,15 +39,13 @@
   var HB_KEY = "sdx-keepawake-hb";
   var LOG_KEY = "sdx-tv-log";
   var HEAL_KEY = "sdx-tv-heal-reload";
-  var REASON_KEY = "sdx-tv-reload-reason"; // gravado pelo app.js antes de location.reload()
+  var REASON_KEY = "sdx-tv-reload-reason"; // motivo da recarga (sessionStorage), lido no próximo início
   var LOG_MAX = 150;
 
   var video = null;
-  var videoCreatedAt = 0;
   var released = false; // solto de propósito (slide em vídeo tocando)
   var recreating = false;
   var recreates = 0;
-  var cycles = 0;
   var lastTime = 0;
   var stuckChecks = 0;
   var advancing = false;
@@ -55,6 +60,8 @@
   var glCanvas = null;
   var wakeLockState = "n/d";
   var debugBox = null;
+  var reloadState = ""; // "", "checando site", "aguardando site" ou "recarregando"
+  var lastBeatAt = 0;
 
   function now() { return new Date().getTime(); }
   function two(n) { return ("0" + n).slice(-2); }
@@ -108,7 +115,7 @@
 
   // ---------- vídeo ----------
   function createVideo() {
-    if (video) return;
+    if (video || reloadState === "recarregando") return;
     var v = document.createElement("video");
     v.id = "keep-awake-video";
     v.setAttribute("muted", ""); v.setAttribute("playsinline", ""); v.setAttribute("autoplay", ""); v.setAttribute("loop", "");
@@ -122,7 +129,6 @@
     v.src = SRC;
     document.body.appendChild(v);
     video = v;
-    videoCreatedAt = now();
     lastTime = 0; stuckChecks = 0;
     play();
   }
@@ -174,6 +180,7 @@
   }
 
   function checkVideo() {
+    if (reloadState === "recarregando") return;
     if (slideVideoActive()) {
       if (!released) { released = true; destroyVideo(); }
       advancing = false;
@@ -185,12 +192,6 @@
       return;
     }
     if (!video) { if (!recreating) createVideo(); return; }
-    if (now() - videoCreatedAt > CYCLE_MS) {
-      cycles++;
-      logEvent("vídeo recriado (ciclo de 10 min)", "cycle");
-      scheduleRecreate();
-      return;
-    }
     if (video.paused || video.ended) play();
     var t = video.currentTime || 0;
     var progressed = (t - lastTime) > 1 || (lastTime > t && t > 1); // avanço normal ou loop reiniciado
@@ -221,6 +222,7 @@
   }
 
   function checkDrawing() {
+    if (reloadState === "recarregando") return;
     var frames = rafCount;
     rafCount = 0;
     lastFrames = frames;
@@ -251,10 +253,63 @@
       healStep = 2;
       logEvent("cura 2: recarregar a página");
       try { localStorage.setItem(HEAL_KEY, String(now())); } catch (_) {}
-      try { sessionStorage.setItem(REASON_KEY, "cura"); } catch (_) {}
-      window.location.reload();
+      safeReload("cura");
     }
   }
+
+  // ---------- recarga segura ----------
+  // Testa o site de verdade (navigator.onLine não é confiável em navegador de TV).
+  function checkSite(done) {
+    var finished = false;
+    function finish(ok, why) { if (!finished) { finished = true; done(ok, why); } }
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", window.location.pathname + "?ka=" + now(), true);
+      xhr.timeout = SITE_CHECK_TIMEOUT_MS;
+      xhr.onload = function () { finish(xhr.status >= 200 && xhr.status < 400, "HTTP " + xhr.status); };
+      xhr.onerror = function () { finish(false, "sem rede"); };
+      xhr.ontimeout = function () { finish(false, "sem resposta em " + (SITE_CHECK_TIMEOUT_MS / 1000) + "s"); };
+      xhr.send();
+    } catch (err) { finish(false, "erro " + (err && err.message)); }
+  }
+
+  function releaseForReload() {
+    destroyVideo();
+    var i;
+    var vids = document.getElementsByTagName("video");
+    for (i = vids.length - 1; i >= 0; i--) {
+      try { vids[i].pause(); vids[i].removeAttribute("src"); vids[i].load(); } catch (_) {}
+    }
+    var stage = document.getElementById("slide-stage");
+    var imgs = stage ? stage.getElementsByTagName("img") : [];
+    for (i = imgs.length - 1; i >= 0; i--) {
+      try { imgs[i].removeAttribute("src"); } catch (_) {}
+    }
+  }
+
+  function safeReload(reason) {
+    if (reloadState) return;
+    reloadState = "checando site";
+    checkSite(function (ok, why) {
+      if (!ok) {
+        reloadState = "aguardando site";
+        logEvent("recarga (" + reason + ") adiada: site não respondeu (" + why + ")", "reload-wait");
+        window.setTimeout(function () { reloadState = ""; safeReload(reason); }, RELOAD_RETRY_MS);
+        return;
+      }
+      reloadState = "recarregando";
+      heartbeat();
+      try { sessionStorage.setItem(REASON_KEY, reason); } catch (_) {}
+      releaseForReload();
+      window.setTimeout(function () { window.location.reload(); }, RELOAD_RELEASE_MS);
+      window.setTimeout(function () {
+        logEvent("recarga (" + reason + ") não aconteceu, página segue");
+        try { sessionStorage.removeItem(REASON_KEY); } catch (_) {}
+        reloadState = "";
+      }, RELOAD_RELEASE_MS + RELOAD_STUCK_MS);
+    });
+  }
+  window.sdxSafeReload = safeReload;
 
   // O conteúdo da página está no lugar? Cobre o caso em que a página segue sendo desenhada, mas vazia.
   function styleProblem(el, name) {
@@ -293,6 +348,7 @@
   var contentBad = false;
   var contentState = "ok";
   function checkContent() {
+    if (reloadState === "recarregando") return;
     var problem = contentProblem();
     if (problem) {
       // só conta como anormal o MESMO problema em verificações seguidas
@@ -344,10 +400,17 @@
 
   // ---------- sinal de vida ----------
   function heartbeat() {
+    var t = now();
+    if (lastBeatAt && t - lastBeatAt > FROZEN_GAP_MS) {
+      logEvent("página ficou congelada por " + dur(t - lastBeatAt) + " (desde " + fmt(lastBeatAt).slice(6) +
+        "; agora visibilidade=" + visState() + ")", "frozen");
+    }
+    lastBeatAt = t;
     try {
       localStorage.setItem(HB_KEY, JSON.stringify({
-        ver: VERSION, start: sessionStart, last: now(), advancing: advancing, recreates: recreates, cycles: cycles,
-        frames: lastFrames, vis: visState(), mem: memMb(), gl: glState, wl: wakeLockState, content: contentState
+        ver: VERSION, start: sessionStart, last: t, advancing: advancing, recreates: recreates,
+        frames: lastFrames, vis: visState(), mem: memMb(), gl: glState, wl: wakeLockState, content: contentState,
+        rl: reloadState
       }));
     } catch (_) {}
   }
@@ -361,7 +424,7 @@
     if (gap !== null && gap > 30000) {
       logEvent("página ficou sem rodar por " + dur(gap) + " (último sinal " + fmt(prev.last) + "; naquele momento: vídeo " +
         (prev.advancing ? "andando" : "parado") + ", desenho " + prev.frames + " quadros/10s, visibilidade=" + prev.vis +
-        ", mem=" + prev.mem + "MB)");
+        ", mem=" + prev.mem + "MB" + (prev.rl ? ", recarga: " + prev.rl : "") + ")");
     }
     var navType = -1;
     try { navType = performance.navigation.type; } catch (_) {}
@@ -385,6 +448,10 @@
     });
     window.addEventListener("blur", function () { logEvent("janela perdeu o foco", "blur"); });
     window.addEventListener("focus", function () { logEvent("janela ganhou o foco", "focus"); });
+    document.addEventListener("freeze", function () { logEvent("navegador congelou a página", "freeze"); heartbeat(); });
+    document.addEventListener("resume", function () { logEvent("navegador retomou a página", "resume"); });
+    window.addEventListener("offline", function () { logEvent("rede caiu (offline)", "net-off"); });
+    window.addEventListener("online", function () { logEvent("rede voltou (online)", "net-on"); });
     // Em captura, para pegar também recursos que não carregam (imagem, script, CSS).
     window.addEventListener("error", function (ev) {
       var t = ev && ev.target;
@@ -422,7 +489,7 @@
       "keep-awake " + VERSION + "  ligado há " + dur(now() - sessionStart) + "  agora " + fmt(now()) + "\n" +
       "vídeo: " + (v ? (v.paused ? "PAUSADO" : "tocando") + " t=" + (v.currentTime || 0).toFixed(1) +
         (advancing ? "  ANDANDO" : "  parado") : (released ? "solto p/ slide" : "recriando…")) +
-        "   recriações: " + recreates + "   ciclos: " + cycles + "\n" +
+        "   recriações: " + recreates + "   recarga: " + (reloadState || "nenhuma") + "\n" +
       "desenho: " + (lastFrames < 0 ? "medindo…" : lastFrames + " quadros/10s") + "   visibilidade: " + visState() +
         "   gpu: " + glState + "   mem: " + (memMb() === null ? "n/d" : memMb() + " MB") + "\n" +
       "conteúdo: " + contentState + "   wakeLock: " + wakeLockState + "   último evento de vídeo: " + (lastError || "nenhum") + "\n" +

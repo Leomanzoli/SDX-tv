@@ -776,7 +776,12 @@ function prefetchNext() {
 }
 
 // Recarrega a página registrando o motivo: o keep-awake.js lê e grava no diário da TV (tv-log.html).
+// sdxSafeReload (keep-awake.js) só recarrega se o site responder; sem rede a TV ficaria na tela de erro do navegador.
 function reloadPage(reason) {
+  if (typeof window.sdxSafeReload === "function") {
+    window.sdxSafeReload(reason);
+    return;
+  }
   try {
     sessionStorage.setItem("sdx-tv-reload-reason", reason);
   } catch (_) {}
