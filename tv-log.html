@@ -16,6 +16,7 @@
   <body>
     <h1>Diário da TV · fotografe esta tela (mais recente primeiro)</h1>
     <div id="status"></div>
+    <div id="probe" style="margin: 0 14px 8px; color: #6cf">sonda de erro nesta página: aguarde 5 s antes de fotografar…</div>
     <div id="log"></div>
     <script>
       (function () {
@@ -24,6 +25,16 @@
           var d = new Date(ms);
           return two(d.getDate()) + "/" + two(d.getMonth() + 1) + " " + two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds());
         }
+        // Sonda: esta página não carrega nenhum script do site. Se "Script error." aparecer aqui também,
+        // ele vem do navegador da TV e não do SDX TV.
+        var probeErrors = [];
+        window.addEventListener("error", function (ev) {
+          probeErrors.push(String(ev && ev.message ? ev.message : "erro") + (ev && ev.filename ? " em " + ev.filename : ""));
+        }, true);
+        window.setTimeout(function () {
+          var el = document.getElementById("probe");
+          el.textContent = "sonda de erro nesta página (5 s): " + (probeErrors.length ? probeErrors.length + " erro(s): " + probeErrors[0] : "nenhum erro");
+        }, 5000);
         var log = [], hb = null;
         try { log = JSON.parse(localStorage.getItem("sdx-tv-log") || "[]") || []; } catch (e) {}
         try { hb = JSON.parse(localStorage.getItem("sdx-keepawake-hb") || "null"); } catch (e) {}
@@ -31,7 +42,7 @@
         if (hb && hb.last) {
           status += "\núltimo sinal da página principal: " + fmt(hb.last) + " (" + (hb.ver || "?") + ", ligada desde " + fmt(hb.start) +
             ")\nnaquele momento: vídeo " + (hb.advancing ? "andando" : "parado") + ", desenho " + hb.frames + " quadros/10s, visibilidade=" +
-            hb.vis + ", gpu=" + hb.gl + ", mem=" + hb.mem + "MB, wakeLock=" + hb.wl + ", recriações=" + hb.recreates + ", ciclos=" + hb.cycles;
+            hb.vis + ", conteúdo=" + hb.content + ", gpu=" + hb.gl + ", mem=" + hb.mem + "MB, wakeLock=" + hb.wl + ", recriações=" + hb.recreates + ", ciclos=" + hb.cycles;
         } else {
           status += "\nsem sinal gravado: a página principal ainda não rodou neste navegador com a versão nova";
         }

@@ -19,7 +19,7 @@
   Escrito em ES5 de propósito (navegadores de TV).
 */
 (function keepAwake() {
-  var VERSION = "v4";
+  var VERSION = "v4.1";
   var SRC = "keep-awake-dark.mp4?v=20261106-3";
   var CHECK_MS = 10000; // verificação de vídeo e de desenho
   var RECREATE_GAP_MS = 5000; // pausa entre destruir e recriar (a TV demora a soltar o canal de vídeo)
@@ -185,7 +185,12 @@
       return;
     }
     if (!video) { if (!recreating) createVideo(); return; }
-    if (now() - videoCreatedAt > CYCLE_MS) { cycles++; scheduleRecreate(); return; }
+    if (now() - videoCreatedAt > CYCLE_MS) {
+      cycles++;
+      logEvent("vídeo recriado (ciclo de 10 min)", "cycle");
+      scheduleRecreate();
+      return;
+    }
     if (video.paused || video.ended) play();
     var t = video.currentTime || 0;
     var progressed = (t - lastTime) > 1 || (lastTime > t && t > 1); // avanço normal ou loop reiniciado
@@ -251,6 +256,58 @@
     }
   }
 
+  // O conteúdo da página está no lugar? Cobre o caso em que a página segue sendo desenhada, mas vazia.
+  function styleProblem(el, name) {
+    var cs = window.getComputedStyle(el);
+    if (cs.display === "none") return name + " display:none";
+    if (cs.visibility === "hidden") return name + " visibility:hidden";
+    if (Number(cs.opacity) < 0.5) return name + " quase transparente";
+    var r = el.getBoundingClientRect();
+    if (r.width < 50 || r.height < 50) return name + " tamanho " + Math.round(r.width) + "x" + Math.round(r.height);
+    return "";
+  }
+  function contentProblem() {
+    try {
+      if (/[?&]preview=/.test(window.location.search)) return "";
+      var problem = styleProblem(document.body, "body");
+      if (problem) return problem;
+      var shell = document.querySelector(".tv-shell");
+      if (!shell) return "sem .tv-shell";
+      problem = styleProblem(shell, "tv-shell");
+      if (problem) return problem;
+      var stage = document.getElementById("slide-stage");
+      if (!stage) return "sem palco";
+      problem = styleProblem(stage, "palco");
+      if (problem) return problem;
+      var slide = stage.lastElementChild;
+      if (!slide) return "palco vazio";
+      if (slide.tagName === "IMG" && (!slide.complete || !slide.naturalWidth)) return "imagem do slide não carregada";
+      problem = styleProblem(slide, "slide");
+      if (problem) return problem;
+      var news = document.getElementById("news-stage");
+      if (news && !news.firstElementChild) return "painel de notícias vazio";
+      return "";
+    } catch (err) { return "erro na verificação: " + err.message; }
+  }
+  var contentBadChecks = 0;
+  var contentBad = false;
+  var contentState = "ok";
+  function checkContent() {
+    var problem = contentProblem();
+    if (problem) {
+      // só conta como anormal o MESMO problema em verificações seguidas
+      contentBadChecks = problem === contentState ? contentBadChecks + 1 : 1;
+      contentState = problem;
+      // duas verificações seguidas, para não acusar a troca de slide
+      if (contentBadChecks >= 2) { contentBad = true; logEvent("conteúdo anormal: " + problem, "content:" + problem); }
+      return;
+    }
+    if (contentBad) logEvent("conteúdo normal de novo");
+    contentBad = false;
+    contentBadChecks = 0;
+    contentState = "ok";
+  }
+
   // Sonda de GPU: um contexto WebGL mínimo avisa quando o processo gráfico do navegador cai.
   function startGlProbe() {
     try {
@@ -290,7 +347,7 @@
     try {
       localStorage.setItem(HB_KEY, JSON.stringify({
         ver: VERSION, start: sessionStart, last: now(), advancing: advancing, recreates: recreates, cycles: cycles,
-        frames: lastFrames, vis: visState(), mem: memMb(), gl: glState, wl: wakeLockState
+        frames: lastFrames, vis: visState(), mem: memMb(), gl: glState, wl: wakeLockState, content: contentState
       }));
     } catch (_) {}
   }
@@ -310,7 +367,8 @@
     try { navType = performance.navigation.type; } catch (_) {}
     var how = reason ? "reload: " + reason : (navType === 1 ? "reload" : "abertura");
     var routine = reason && gap !== null && gap <= 30000;
-    logEvent("início " + VERSION + " (" + how + ")", routine ? "boot-" + reason : null);
+    var size = window.innerWidth + "x" + window.innerHeight + "@" + (window.devicePixelRatio || 1);
+    logEvent("início " + VERSION + " (" + how + ") tela " + size, routine ? "boot-" + reason : null);
   }
 
   function attachEventLogging() {
@@ -327,10 +385,20 @@
     });
     window.addEventListener("blur", function () { logEvent("janela perdeu o foco", "blur"); });
     window.addEventListener("focus", function () { logEvent("janela ganhou o foco", "focus"); });
+    // Em captura, para pegar também recursos que não carregam (imagem, script, CSS).
     window.addEventListener("error", function (ev) {
+      var t = ev && ev.target;
+      if (t && t !== window && t.tagName) {
+        if (t.id === "keep-awake-video") return; // já registrado em createVideo
+        var src = String(t.currentSrc || t.src || t.href || "").replace(/[?#].*$/, "").replace(/^.*\//, "").slice(0, 60);
+        logEvent("recurso não carregou: <" + t.tagName.toLowerCase() + "> " + src, "res:" + src);
+        return;
+      }
       var msg = String(ev && ev.message ? ev.message : "erro").slice(0, 90);
-      logEvent("erro JS: " + msg + (ev && ev.lineno ? " @" + ev.lineno : ""), "err:" + msg);
-    });
+      var file = String(ev && ev.filename ? ev.filename : "").replace(/[?#].*$/, "").replace(/^.*\//, "").slice(0, 40);
+      // "Script error." sem arquivo = script de outra origem (não é app.js nem keep-awake.js).
+      logEvent("erro JS: " + msg + (file ? " em " + file + ":" + ev.lineno : " (script de fora da página)"), "err:" + msg);
+    }, true);
     window.addEventListener("unhandledrejection", function (ev) {
       var msg = String(ev && ev.reason && ev.reason.message ? ev.reason.message : ev && ev.reason).slice(0, 90);
       logEvent("promessa rejeitada: " + msg, "rej:" + msg);
@@ -357,7 +425,7 @@
         "   recriações: " + recreates + "   ciclos: " + cycles + "\n" +
       "desenho: " + (lastFrames < 0 ? "medindo…" : lastFrames + " quadros/10s") + "   visibilidade: " + visState() +
         "   gpu: " + glState + "   mem: " + (memMb() === null ? "n/d" : memMb() + " MB") + "\n" +
-      "wakeLock: " + wakeLockState + "   último evento de vídeo: " + (lastError || "nenhum") + "\n" +
+      "conteúdo: " + contentState + "   wakeLock: " + wakeLockState + "   último evento de vídeo: " + (lastError || "nenhum") + "\n" +
       "--- diário (últimos " + tail.length + " de " + log.length + ") ---\n" + lines.join("\n") + "\n" +
       "UA: " + navigator.userAgent.slice(-75);
   }
@@ -386,7 +454,7 @@
     tryWakeLock();
     createVideo();
     window.requestAnimationFrame(rafLoop);
-    window.setInterval(function () { checkVideo(); checkDrawing(); }, CHECK_MS);
+    window.setInterval(function () { checkVideo(); checkDrawing(); checkContent(); }, CHECK_MS);
     window.setInterval(heartbeat, HEARTBEAT_MS);
     window.setInterval(renderDebug, 1000);
     heartbeat();
