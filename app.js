@@ -775,12 +775,20 @@ function prefetchNext() {
   prefetchEl = v;
 }
 
+// Recarrega a página registrando o motivo: o keep-awake.js lê e grava no diário da TV (tv-log.html).
+function reloadPage(reason) {
+  try {
+    sessionStorage.setItem("sdx-tv-reload-reason", reason);
+  } catch (_) {}
+  location.reload();
+}
+
 function registerMediaError(item, reason) {
   consecutiveMediaErrors += 1;
   console.warn("[SDX-TV][SLIDE] Falha de mídia", { src: item.src, type: item.type, reason, consecutiveMediaErrors });
   if (consecutiveMediaErrors >= config.maxConsecutiveMediaErrors) {
     console.error("[SDX-TV][WATCHDOG] Muitas falhas consecutivas, recarregando página");
-    location.reload();
+    reloadPage("falhas de mídia");
   }
 }
 
@@ -985,7 +993,7 @@ function startWatchdog() {
       const text = await response.text();
       if (slidesEtag !== null && text !== slidesEtag) {
         console.info("[SDX-TV][WATCHDOG] slides.json alterado, recarregando");
-        location.reload();
+        reloadPage("slides.json mudou");
       }
     } catch (_) {}
   }, refreshMs);
@@ -995,7 +1003,7 @@ function startWatchdog() {
     const now = new Date();
     if (now.getHours() === config.dailyReloadHour && now.getDate() !== bootDay) {
       console.info("[SDX-TV][WATCHDOG] reload diário");
-      location.reload();
+      reloadPage("diário");
     }
   }, 60000);
 
@@ -1003,7 +1011,7 @@ function startWatchdog() {
   if (isTvLite && tvReloadMs > 0) {
     window.setTimeout(() => {
       console.info("[SDX-TV][WATCHDOG] reload periódico da TV");
-      location.reload();
+      reloadPage("30min");
     }, tvReloadMs);
   }
 }

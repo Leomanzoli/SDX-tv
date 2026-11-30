@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <title>SDX TV · diário da TV</title>
+    <style>
+      html, body { margin: 0; background: #000; color: #0f0; font: 15px/1.35 monospace; }
+      h1 { font-size: 18px; margin: 10px 14px 4px; color: #fff; }
+      #status { margin: 0 14px 8px; color: #ff4; white-space: pre-wrap; }
+      #log { margin: 0 14px; -webkit-column-count: 2; column-count: 2; -webkit-column-gap: 24px; column-gap: 24px; }
+      #log div { white-space: pre-wrap; word-break: break-word; -webkit-column-break-inside: avoid; break-inside: avoid; }
+      .hot { color: #f66; }
+      .heal { color: #6cf; }
+    </style>
+  </head>
+  <body>
+    <h1>Diário da TV · fotografe esta tela (mais recente primeiro)</h1>
+    <div id="status"></div>
+    <div id="log"></div>
+    <script>
+      (function () {
+        function two(n) { return ("0" + n).slice(-2); }
+        function fmt(ms) {
+          var d = new Date(ms);
+          return two(d.getDate()) + "/" + two(d.getMonth() + 1) + " " + two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds());
+        }
+        var log = [], hb = null;
+        try { log = JSON.parse(localStorage.getItem("sdx-tv-log") || "[]") || []; } catch (e) {}
+        try { hb = JSON.parse(localStorage.getItem("sdx-keepawake-hb") || "null"); } catch (e) {}
+        var status = "agora " + fmt(new Date().getTime()) + "   eventos: " + log.length;
+        if (hb && hb.last) {
+          status += "\núltimo sinal da página principal: " + fmt(hb.last) + " (" + (hb.ver || "?") + ", ligada desde " + fmt(hb.start) +
+            ")\nnaquele momento: vídeo " + (hb.advancing ? "andando" : "parado") + ", desenho " + hb.frames + " quadros/10s, visibilidade=" +
+            hb.vis + ", gpu=" + hb.gl + ", mem=" + hb.mem + "MB, wakeLock=" + hb.wl + ", recriações=" + hb.recreates + ", ciclos=" + hb.cycles;
+        } else {
+          status += "\nsem sinal gravado: a página principal ainda não rodou neste navegador com a versão nova";
+        }
+        status += "\nUA: " + navigator.userAgent;
+        document.getElementById("status").textContent = status;
+        var box = document.getElementById("log");
+        for (var i = log.length - 1; i >= 0 && i >= log.length - 70; i--) {
+          var e = log[i];
+          var div = document.createElement("div");
+          div.textContent = fmt(e.t) + "  " + e.m + (e.n > 1 ? "  (x" + e.n + ", último " + fmt(e.t2).slice(6) + ")" : "");
+          if (/parou|sem rodar|perdido|erro/.test(e.m)) div.className = "hot";
+          else if (/cura|voltou/.test(e.m)) div.className = "heal";
+          box.appendChild(div);
+        }
+      })();
+    </script>
+  </body>
+</html>
